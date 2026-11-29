@@ -10,6 +10,10 @@ interface InventoryItem {
   gridY: number;
 }
 
+// Fixed low-resolution framebuffer for crisp late-90s pixel scaling.
+const RENDER_WIDTH = 426;
+const RENDER_HEIGHT = 240;
+
 interface HUDState {
   health: number;
   radiation: number;
@@ -38,7 +42,7 @@ export default function App() {
     weaponName: 'PMm Makarov',
     currentMag: 8,
     magSize: 8,
-    reserveAmmo: 32,
+    reserveAmmo: 50,
     inventory: [],
     armorSlot: null,
     artifactSlots: [null, null],
@@ -119,19 +123,21 @@ export default function App() {
     // THREE.JS SETUP
     // ============================================================
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x4a5240);
-    scene.fog = new THREE.Fog(0x4a5240, 15, 85);
+    scene.background = new THREE.Color(0x68705f);
+    scene.fog = new THREE.Fog(0x68705f, 25, 130);
     gd.scene = scene;
 
-    const camera = new THREE.PerspectiveCamera(75, 320 / 240, 0.1, 100);
+    const camera = new THREE.PerspectiveCamera(75, RENDER_WIDTH / RENDER_HEIGHT, 0.1, 100);
 
     const renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
-    renderer.setSize(320, 240, false);
+    renderer.setSize(RENDER_WIDTH, RENDER_HEIGHT, false);
     renderer.setPixelRatio(1);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.NoToneMapping;
 
-    const ambientLight = new THREE.AmbientLight(0x606050, 0.6);
+    const ambientLight = new THREE.HemisphereLight(0xa7aa90, 0x393725, 0.85);
     scene.add(ambientLight);
-    const dirLight = new THREE.DirectionalLight(0xffe8c0, 0.8);
+    const dirLight = new THREE.DirectionalLight(0xffd9a6, 1.1);
     dirLight.position.set(30, 50, 20);
     scene.add(dirLight);
 
@@ -156,9 +162,12 @@ export default function App() {
     const weapons = [createWeaponViewmodel('pistol'), createWeaponViewmodel('rifle')];
     gd.weapons = weapons;
     gd.currentWeaponIdx = 0;
+    gd.inventory = [];
+    gd.armorSlot = null;
+    gd.artifactSlots = [null, null];
 
     const weaponScene = new THREE.Scene();
-    const weaponCamera = new THREE.PerspectiveCamera(60, 320 / 240, 0.01, 10);
+    const weaponCamera = new THREE.PerspectiveCamera(60, RENDER_WIDTH / RENDER_HEIGHT, 0.01, 10);
     weaponScene.add(new THREE.AmbientLight(0xffffff, 0.7));
     const wDirLight = new THREE.DirectionalLight(0xffffff, 0.5);
     wDirLight.position.set(1, 2, 1);
@@ -315,8 +324,43 @@ export default function App() {
       gd.log = [...gd.log.slice(-6), msg];
     }
 
+    function getStackCount(item: InventoryItem): number {
+      const match = item.name.match(/\((\d+)\)$/);
+      return match ? Number(match[1]) : 1;
+    }
+
+    function ammoTypeForWeapon(index: number): 'ammo9' | 'ammo545' {
+      return index === 0 ? 'ammo9' : 'ammo545';
+    }
+
+    function getInventoryAmmoCount(type: 'ammo9' | 'ammo545'): number {
+      return gd.inventory.filter(item => item.type === type)
+        .reduce((total, item) => total + getStackCount(item), 0);
+    }
+
+    function consumeInventoryAmmo(type: 'ammo9' | 'ammo545', amount: number): number {
+      let remaining = amount;
+      for (const item of [...gd.inventory]) {
+        if (item.type !== type || remaining <= 0) continue;
+        const current = getStackCount(item);
+        const consumed = Math.min(current, remaining);
+        const next = current - consumed;
+        const baseName = item.name.replace(/\s+\(\d+\)$/, '');
+        if (next === 0) gd.inventory.splice(gd.inventory.indexOf(item), 1);
+        else item.name = next > 1 ? `${baseName} (${next})` : baseName;
+        remaining -= consumed;
+      }
+      return amount - remaining;
+    }
+
+    function syncReserveAmmo() {
+      weapons[0].reserveAmmo = getInventoryAmmoCount('ammo9');
+      weapons[1].reserveAmmo = getInventoryAmmoCount('ammo545');
+    }
+
     function startReload() {
       const w = weapons[gd.currentWeaponIdx];
+      w.reserveAmmo = getInventoryAmmoCount(ammoTypeForWeapon(gd.currentWeaponIdx));
       if (w.isReloading || w.currentMag === w.magSize || w.reserveAmmo <= 0) return;
       w.isReloading = true;
       w.reloadStartTime = performance.now() / 1000;
@@ -327,9 +371,10 @@ export default function App() {
     function finishReload() {
       const w = weapons[gd.currentWeaponIdx];
       const needed = w.magSize - w.currentMag;
-      const available = Math.min(needed, w.reserveAmmo);
-      w.currentMag += available;
-      w.reserveAmmo -= available;
+      const ammoType = ammoTypeForWeapon(gd.currentWeaponIdx);
+      const available = Math.min(needed, getInventoryAmmoCount(ammoType));
+      w.currentMag += consumeInventoryAmmo(ammoType, available);
+      syncReserveAmmo();
       w.isReloading = false;
       addLog(`${w.name} reloaded (${w.currentMag}/${w.magSize})`);
     }
@@ -403,52 +448,56 @@ export default function App() {
       setTimeout(() => scene.remove(spark), 100);
     }
 
-    function addToInventory(type: ItemType, name: string, count: number) {
-      // Try to stack with existing items of same type
-      for (const inv of gd.inventory) {
-        if (inv.type === type) {
-          // Find current count for this stack (stored in name as "name (count)")
-          const match = inv.name.match(/\((\d+)\)$/);
-          const currentCount = match ? parseInt(match[1]) : 1;
-          const spaceLeft = 999 - currentCount;
-          if (spaceLeft > 0) {
-            const toAdd = Math.min(count, spaceLeft);
-            const newCount = currentCount + toAdd;
-            inv.name = `${name} (${newCount})`;
-            count -= toAdd;
-            if (count <= 0) return true;
-          }
+    function addToInventory(type: ItemType, name: string, count: number): boolean {
+      const isAmmo = type === 'ammo9' || type === 'ammo545';
+      const existingCapacity = isAmmo ? gd.inventory
+        .filter(item => item.type === type)
+        .reduce((total, item) => total + Math.max(0, 999 - getStackCount(item)), 0) : 0;
+      const emptySlots = Math.max(0, 24 - gd.inventory.length);
+      const requiredSlots = isAmmo ? Math.ceil(Math.max(0, count - existingCapacity) / 999) : count;
+      if (requiredSlots > emptySlots) return false;
+
+      if (isAmmo) {
+        for (const inv of gd.inventory) {
+          if (inv.type !== type || count <= 0) continue;
+          const current = getStackCount(inv);
+          const added = Math.min(count, 999 - current);
+          if (added <= 0) continue;
+          const total = current + added;
+          inv.name = total > 1 ? `${name} (${total})` : name;
+          count -= added;
         }
       }
-      
-      // Create new stack(s)
+
       while (count > 0) {
-        const stackSize = Math.min(count, 999);
-        const gridItem: InventoryItem = { 
-          type, 
+        const stackSize = isAmmo ? Math.min(count, 999) : 1;
+        const gridItem: InventoryItem = {
+          type,
           name: stackSize > 1 ? `${name} (${stackSize})` : name,
-          gridX: 0, 
-          gridY: 0 
+          gridX: 0,
+          gridY: 0,
         };
         let placed = false;
         for (let y = 0; y < 4 && !placed; y++) {
           for (let x = 0; x < 6 && !placed; x++) {
-            if (!gd.inventory.find(i => i.gridX === x && i.gridY === y)) {
+            if (!gd.inventory.find(item => item.gridX === x && item.gridY === y)) {
               gridItem.gridX = x;
               gridItem.gridY = y;
               placed = true;
             }
           }
         }
-        if (placed) {
-          gd.inventory.push(gridItem);
-          count -= stackSize;
-        } else {
-          break; // Inventory full
-        }
+        if (!placed) return false;
+        gd.inventory.push(gridItem);
+        count -= stackSize;
       }
       return true;
     }
+
+    // Starting reserve ammunition is stored visibly in the backpack.
+    addToInventory('ammo9', '9x18mm Ammo', 50);
+    addToInventory('ammo545', '5.45x39mm Ammo', 100);
+    syncReserveAmmo();
 
     function tryPickup() {
       const playerGround = new THREE.Vector3(gd.playerPos.x, 0, gd.playerPos.z);
@@ -456,17 +505,18 @@ export default function App() {
         if (item.collected) continue;
         const dist = playerGround.distanceTo(new THREE.Vector3(item.position.x, 0, item.position.z));
         if (dist < 3) {
+          let count = 1;
+          if (item.type === 'ammo9') count = 16;
+          else if (item.type === 'ammo545') count = 30;
+          if (!addToInventory(item.type, item.name, count)) {
+            addLog('Backpack full — cannot pick up item.');
+            break;
+          }
           item.collected = true;
           scene.remove(item.mesh);
           audio.playPickup();
           addLog(`Picked up ${item.name}`);
-
-          // All items go to inventory with stacking
-          let count = 1;
-          if (item.type === 'ammo9') count = 16;
-          else if (item.type === 'ammo545') count = 30;
-          
-          addToInventory(item.type, item.name, count);
+          syncReserveAmmo();
           break;
         }
       }
@@ -491,7 +541,7 @@ export default function App() {
     let lastTime = performance.now();
     let animFrameId: number;
     let hudUpdateTimer = 0;
-    let wasMouseDown = false;
+    let wasFiring = false;
     let gpCrouchLast = false;
     let gpReloadLast = false;
     let gpWepLast = false;
@@ -684,27 +734,14 @@ export default function App() {
       camera.rotation.y = gd.yaw;
       camera.rotation.x = gd.pitch;
 
-      // ---- FIRING - FIXED ----
+      // Track effective firing edges, not raw mouse state. The first click can
+      // acquire pointer lock; this fires once lock is actually active.
       const w = weapons[gd.currentWeaponIdx];
-      const firing = (gd.isMouseDown && isLocked) || gpFire;
-      
-      // Detect mouse just pressed (transition from not-pressed to pressed)
-      const mouseJustPressed = gd.isMouseDown && !wasMouseDown;
-      
-      if (firing) {
-        if (w.auto) {
-          // Full-auto: fire continuously while held
-          fireWeapon();
-        } else {
-          // Semi-auto: fire only on the frame mouse is first pressed
-          if (mouseJustPressed) {
-            fireWeapon();
-          }
-        }
-      }
-      
-      // Update wasMouseDown for next frame
-      wasMouseDown = gd.isMouseDown;
+      const firing = !showInventoryRef.current && !gd.isDead &&
+        ((gd.isMouseDown && isLocked) || gpFire);
+      const fireJustPressed = firing && !wasFiring;
+      if (firing && (w.auto || fireJustPressed)) fireWeapon();
+      wasFiring = firing;
 
       if (w.isReloading) {
         const elapsed = performance.now() / 1000 - w.reloadStartTime;
@@ -865,23 +902,6 @@ export default function App() {
         gd.inventory.splice(idx, 1);
         gd.audio?.playPickup();
         break;
-      case 'ammo9': {
-        // Parse count from name
-        const match = item.name.match(/\((\d+)\)$/);
-        const count = match ? parseInt(match[1]) : 1;
-        gd.weapons[0].reserveAmmo += count;
-        gd.inventory.splice(idx, 1);
-        gd.audio?.playPickup();
-        break;
-      }
-      case 'ammo545': {
-        const match = item.name.match(/\((\d+)\)$/);
-        const count = match ? parseInt(match[1]) : 1;
-        gd.weapons[1].reserveAmmo += count;
-        gd.inventory.splice(idx, 1);
-        gd.audio?.playPickup();
-        break;
-      }
       case 'armor': {
         const old = gd.armorSlot;
         gd.armorSlot = item;
@@ -1082,13 +1102,17 @@ export default function App() {
                     return (
                       <div
                         key={idx}
-                        className={`w-11 h-11 border flex flex-col items-center justify-center cursor-pointer text-sm transition-colors relative
+                        className={`w-11 h-11 border flex flex-col items-center justify-center text-sm transition-colors relative
                           ${item
-                            ? 'border-green-700 bg-green-950/60 hover:bg-green-900/60 hover:border-green-500'
+                            ? `border-green-700 bg-green-950/60 ${item.type === 'ammo9' || item.type === 'ammo545' ? 'cursor-default' : 'cursor-pointer hover:bg-green-900/60 hover:border-green-500'}`
                             : 'border-gray-800 bg-gray-900/20'
                           }`}
-                        onClick={() => item && useItem(item)}
-                        title={item ? `Use: ${item.name}` : ''}
+                        onClick={() => {
+                          if (item && item.type !== 'ammo9' && item.type !== 'ammo545') useItem(item);
+                        }}
+                        title={item
+                          ? (item.type === 'ammo9' || item.type === 'ammo545' ? `${item.name} — reload with R` : `Use: ${item.name}`)
+                          : ''}
                       >
                         {item && (
                           <>
@@ -1118,7 +1142,7 @@ export default function App() {
                     );
                   })}
                 </div>
-                <p className="text-gray-600 text-[10px] mt-2">Click or [X] to use/equip</p>
+                <p className="text-gray-600 text-[10px] mt-2">Ammo stays in your backpack; press [R] to reload. Click other items to use/equip.</p>
               </div>
             </div>
 
